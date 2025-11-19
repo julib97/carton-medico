@@ -168,10 +168,14 @@ def parsear_historia_clinica(texto):
                 data["estad_n"] = m_n.group(1)   # ej: "N1"
 
 
-        # Estadificación M
-        m_m = re.search(r"\bM[:\s]+([A-Za-z0-9]+)", linea)
-        if m_m:
-            data["estad_m"] = m_m.group(1)
+        
+        # ========= ESTADIFICACIÓN: M =========
+        # Ejemplo: "M: M0"
+        if linea.strip().upper().startswith("M:"):
+            m_m = re.search(r"M\s*:\s*([A-Za-z0-9]+)", linea, re.IGNORECASE)
+            if m_m:
+                data["estad_m"] = m_m.group(1)   # ej: "M0"
+
 
         # ========= ESTADIFICACIÓN: ESTADIO =========
         # Ejemplo en el PDF: "Estadio: Stage IIIC1"
@@ -464,15 +468,19 @@ def completar_carton_medico(datos):
     ws_d = wb["Dorso"]
     
 
-    # Guardar a un buffer en memoria
-    output = io.BytesIO()
-    wb.save(output)
-    output.seek(0)
-    return output
-
-    # =======================
+     # =======================
     # 2. PRESCRIPCIÓN BRAQUI
     # =======================
+    def formatear_dosis(valor):
+        """Devuelve 'X.Y Gy' con 1 decimal."""
+        if valor is None:
+            return None
+        try:
+            v = float(valor)
+            return f"{v:.1f} Gy"
+        except:
+            return f"{valor} Gy"
+
 
     dosis_total = datos.get("braqui_dosis_total")
     n_fx        = datos.get("braqui_n_fracciones")
@@ -484,15 +492,23 @@ def completar_carton_medico(datos):
     # C38 → Dosis x fracción
 
     if dosis_total is not None:
-        ws_f["C36"] = dosis_total  # podés poner f"{dosis_total} Gy" si querés
+          ws_f["C36"] = formatear_dosis(dosis_total)  # podés poner f"{dosis_total} Gy" si querés
 
     if n_fx is not None:
         ws_f["C37"] = int(n_fx) if float(n_fx).is_integer() else n_fx
 
     if dosis_fx is not None:
-        ws_f["C38"] = dosis_fx
+         ws_f["C38"] = formatear_dosis(dosis_fx)
 
 
+
+    # Guardar a un buffer en memoria
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output
+
+   
 
 # ========== RUTAS FLASK ==========
 
