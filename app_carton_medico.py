@@ -7,6 +7,8 @@ from openpyxl.worksheet.page import PageMargins
 import fitz  # PyMuPDF
 import tempfile
 import subprocess
+from openpyxl.cell.cell import MergedCell
+from openpyxl.styles import Alignment
 
 
 
@@ -68,40 +70,61 @@ def extraer_texto_pdf(file_storage):
 def parsear_historia_clinica(texto):
     """
     Saca:
-    - nombre_completo
-    - hc
+    - nombre_completo  
     - dni
     - edad
+    - id
     Devuelve dict con esas keys (pueden ser None si no se encuentran).
     """
     data = {
         "nombre_completo": None,
-        "hc": None,
-        "dni": None,
         "edad": None,
         "peso": None,
+        "id": None,
+        "diagnostico": None,
+        "histologia": None,
+        "estad_t": None,
+        "estad_n": None,
+        "estad_m": None,
+        "estad_estadio": None,
+        "interrogatorio":None,
+
 
         # acá más adelante agregamos: diagnostico, estadio, etc.
     }
 
+    data["_bloques_interrogatorio"] = []
     lineas = [l.strip() for l in texto.splitlines() if l.strip()]
 
     for i, linea in enumerate(lineas):
         # Nombre del paciente: en tu PDF es "Paciente" en una línea, y EN LA SIGUIENTE el nombre
         if linea.upper() == "PACIENTE" and i + 1 < len(lineas):
             data["nombre_completo"] = lineas[i + 1].strip()
+        
+        
+          # === ID del paciente (robusto, evita confundir con años) ===
+        if data.get("id") is None and "id" in linea.lower():
 
-        # HC: aparece como "HC:" y la línea siguiente tiene el número
-        if linea.startswith("HC:") and i + 1 < len(lineas):
-            candidato = lineas[i + 1].strip()
-            # evitar que agarre "Documento..." por si acaso
-            if not candidato.upper().startswith("DOCUMENTO"):
-                data["hc"] = candidato
+            # Vamos a mirar: linea actual, siguiente y la otra
+            posibles = []
+            ventanas = [linea]
 
-        # DNI: "Documento DNI 32310083"
-        m_dni = re.search(r"Documento\s+DNI\s+(\d+)", linea, re.IGNORECASE)
-        if m_dni:
-            data["dni"] = m_dni.group(1)
+            if i + 1 < len(lineas):
+                ventanas.append(lineas[i+1])
+            if i + 2 < len(lineas):
+                ventanas.append(lineas[i+2])
+
+            # Buscamos SOLO números grandes (evita 19, 25, 2025, etc.)
+            for v in ventanas:
+                nums = re.findall(r"\b(\d{5,8})\b", v)
+                for n in nums:
+                    # Filtrar números tipo 2025 (años)
+                    if int(n) > 3000:   # Un ID nunca es menor a esto
+                        posibles.append(int(n))
+
+            # Si encontramos candidatos, agarramos el MAYOR (siempre es el ID)
+            if posibles:
+                data["id"] = str(max(posibles))
 
         # Edad: "Edad" en una línea y en la siguiente "39 años"
         if linea.upper() == "EDAD" and i + 1 < len(lineas):
@@ -114,8 +137,208 @@ def parsear_historia_clinica(texto):
             m_peso = re.search(r"(\d+(?:[.,]\d+)?)", lineas[i+1])
             if m_peso:
                 data["peso"] = float(m_peso.group(1).replace(",", "."))
+           # === ID del paciente ===
+        # Buscamos el ID tomando la línea actual + la siguiente (por si el PDF corta el texto raro)
+        
+        # ========= DIAGNÓSTICO (desde Grupo) =========
+        # En el PDF aparece así:
+        # Grupo:
+        # TUMOR MALIGNO DEL CUELLO DEL UTERO
+        if "GRUPO" in linea.upper():
+            if i + 1 < len(lineas):
+                linea_diagnostico = lineas[i + 1].strip()
+
+        # evitar texto irrelevante como "diagnostico"
+                if linea_diagnostico.lower() != "diagnostico":
+                    data["diagnostico"] = linea_diagnostico
+
+        # ========= ESTADIFICACIÓN: T =========
+        # Busca líneas tipo "T: T2b"
+        if linea.strip().upper().startswith("T:"):
+            m_t = re.search(r"T\s*:\s*([A-Za-z0-9]+)", linea)
+            if m_t:
+                data["estad_t"] = m_t.group(1)   # ej: "T2b"
+
+
+        
+        # ========= ESTADIFICACIÓN: N =========
+        if linea.strip().upper().startswith("N:"):
+            m_n = re.search(r"N\s*:\s*([A-Za-z0-9]+)", linea)
+            if m_n:
+                data["estad_n"] = m_n.group(1)   # ej: "N1"
+
+
+        # Estadificación M
+        m_m = re.search(r"\bM[:\s]+([A-Za-z0-9]+)", linea)
+        if m_m:
+            data["estad_m"] = m_m.group(1)
+
+        # ========= ESTADIFICACIÓN: ESTADIO =========
+        # Ejemplo en el PDF: "Estadio: Stage IIIC1"
+        if linea.upper().startswith("ESTADIO:"):
+            m_e = re.search(r"Estadio:\s*(.+)", linea, re.IGNORECASE)
+            if m_e:
+                data["estad_estadio"] = m_e.group(1).strip()
+        
+         # ========= HISTOLOGÍA =========
+        # Ejemplo en PDF: "Histologia: CARCINOMA ESCAMOSO"
+        if linea.lower().startswith("histologia"):
+            m_h = re.search(r"histologia\s*:\s*(.+)", linea, re.IGNORECASE)
+            if m_h:
+                data["histologia"] = m_h.group(1).strip()
+
+    
+
+        # ========= INTERROGATORIO (último bloque) =========
+        if "INTERROGATORIO" in linea.upper():
+            j = i + 1
+            bloque = []
+
+            # saltar posibles líneas vacías
+            while j < len(lineas) and not lineas[j].strip():
+                j += 1
+
+            # saltar línea tipo "BRUNL   19/05/2025 18:35:52" si está
+            if j < len(lineas) and re.search(r"\d{2}/\d{2}/\d{4}", lineas[j]):
+                j += 1
+
+            # ahora sí, juntar TODO el texto del interrogatorio
+            while j < len(lineas):
+                l2 = lineas[j].rstrip()
+
+                # si está vacía, la guardamos como salto de línea y seguimos
+                if not l2:
+                    bloque.append("")
+                    j += 1
+                    continue
+
+                # si aparece un título nuevo en MAYÚSCULAS, cortamos el bloque
+                if (
+                    l2.isupper()
+                    and len(l2) <= 60
+                    and "INTERROGATORIO" not in l2.upper()
+                    and not l2.lstrip().startswith(("*", "-"))
+                    ):
+                    break
+
+                bloque.append(l2)
+                j += 1
+
+            if bloque:
+                data["_bloques_interrogatorio"].append("\n".join(bloque))
+
+      # Elegimos SIEMPRE el último interrogatorio encontrado
+    if data["_bloques_interrogatorio"]:
+            data["interrogatorio"] = data["_bloques_interrogatorio"][-1]
+    else:
+            data["interrogatorio"] = None
+
+     # limpiamos la clave interna
+    data.pop("_bloques_interrogatorio", None)
+
+   # ====== PRESCRIPCIÓN BRAQUI (dosis total / N° fx / dosis por fx) ======
+    presc_braqui = parsear_prescripcion_braqui(texto)
+    if presc_braqui:
+        data["braqui_dosis_total"] = presc_braqui["dosis_total"]
+        data["braqui_n_fracciones"] = presc_braqui["n_fracciones"]
+        data["braqui_dosis_por_fraccion"] = presc_braqui["dosis_por_fraccion"]
+    else:
+        data["braqui_dosis_total"] = None
+        data["braqui_n_fracciones"] = None
+        data["braqui_dosis_por_fraccion"] = None
+
+
 
     return data
+
+
+def parsear_prescripcion_braqui(texto):
+    """
+    Busca en el PDF la tabla 'Dosis por fracción / N° de Fracciones / ...'
+    y devuelve SOLO la prescripción de BRAQUI (no la de RTE).
+
+    Devuelve dict con:
+      - dosis_por_fraccion
+      - n_fracciones
+      - fracciones_por_semana
+      - dosis_total
+      - dosis_total_con_externa
+    o None si no se pudo encontrar.
+    """
+    lineas = [l.strip() for l in texto.splitlines()]
+
+    # 1) Busco la zona que arranca en 'Dosis por fracción'
+    idx_dosispor = next(
+        (i for i, l in enumerate(lineas) if "dosis por fracción" in l.lower()),
+        None
+    )
+    if idx_dosispor is None:
+        return None
+
+    # 2) Hasta 'Conducta Terapéutica' (fin de esa tabla)
+    idx_end = next(
+        (i for i, l in enumerate(lineas[idx_dosispor:], start=idx_dosispor)
+         if "conducta terapéutica" in l.lower()),
+        len(lineas)
+    )
+
+    # Me quedo con la parte intermedia
+    relevantes = [l.strip() for l in lineas[idx_dosispor+1:idx_end] if l.strip()]
+
+    grupos = []
+    num_re = re.compile(r"^\d+(?:[.,]\d+)?$")  # 2  2.00  24,5
+
+    k = 0
+    while k < len(relevantes):
+        if num_re.match(relevantes[k]):
+            nums = []
+            start = k
+            while k < len(relevantes) and len(nums) < 5 and num_re.match(relevantes[k]):
+                nums.append(float(relevantes[k].replace(",", ".")))
+                k += 1
+
+            # Si tengo exactamente 5 números → (Gy/fx, N fx, fx/sem, Dosis total, Dosis total+RTE)
+            if len(nums) == 5:
+                prev = " ".join(relevantes[max(0, start-6):start])
+                nxt  = " ".join(relevantes[k:min(len(relevantes), k+6)])
+                grupos.append({"values": nums, "prev": prev, "next": nxt})
+        else:
+            k += 1
+
+    if not grupos:
+        return None
+
+    def ctx(g):
+        return (g["prev"] + " " + g["next"]).lower()
+
+    marcadores_braqui = ["bqt", "braqui", "uterovaginal",
+                         "vaginal", "hr-ctv", "cervicovaginal"]
+
+    # 1) Si algún grupo habla de anestesia → ese es braqui (tomamos el último por si hay varios)
+    grupos_anestesia = [g for g in grupos if "anestesia" in ctx(g)]
+    if grupos_anestesia:
+        elegido = grupos_anestesia[-1]
+    else:
+        # 2) Si no, tomamos el ÚLTIMO grupo que mencione BQT / Braqui / etc.
+        grupos_marcadores = [
+            g for g in grupos
+            if any(m in ctx(g) for m in marcadores_braqui)
+        ]
+        if grupos_marcadores:
+            elegido = grupos_marcadores[-1]
+        else:
+            # 3) Recontra-fallback: el último grupo de todos
+            elegido = grupos[-1]
+
+    v = elegido["values"]
+    return {
+        "dosis_por_fraccion": v[0],
+        "n_fracciones": v[1],
+        "fracciones_por_semana": v[2],
+        "dosis_total": v[3],
+        "dosis_total_con_externa": v[4],
+    }
+
 
 def separar_apellido_nombre(nombre_completo):
     """
@@ -185,7 +408,55 @@ def completar_carton_medico(datos):
     peso = datos.get("peso")
     if peso is not None:
         ws_f["I10"] = f"{peso} kg"
+     # ID del paciente en el cartón médico
+    id_paciente = datos.get("id")
+    if id_paciente:
+        ws_f["C11"] = id_paciente  
+     # DIAGNÓSTICO – GRUPO
+    if datos.get("diagnostico"):
+        ws_f["C14"] = datos["diagnostico"]
 
+    # HISTOLOGÍA
+    if datos.get("histologia"):
+        ws_f["C16"] = datos["histologia"]
+
+    
+    # === ESTADIFICACIÓN: T ===
+    if datos.get("estad_t"):
+        ws_f["C15"] = f"T: {datos['estad_t']}"
+
+    # === ESTADIFICACIÓN: N ===
+    if datos.get("estad_n"):
+        ws_f["D15"] = f"N: {datos["estad_n"]}"
+
+    # === ESTADIFICACIÓN: N ===
+    if datos.get("estad_m"):
+        ws_f["E15"] = f"M: {datos["estad_m"]}"
+
+    # === ESTADIFICACIÓN: ESTADIO ===
+    if datos.get("estad_estadio"):
+        ws_f["G15"] = f"ESTADIO: {datos["estad_estadio"]}"
+
+    # === HISTOLOGÍA ===
+    if datos.get("histologia"):
+        ws_f["C16"] = datos["histologia"]
+
+    # === INTERROGATORIO (C17) ===
+    if datos.get("interrogatorio"):
+        cell = ws_f["C17"]   # C17 es donde querés el texto
+
+    # Por si C17 estuviera dentro de un rango combinado
+        if isinstance(cell, MergedCell):
+            for merged_range in ws_f.merged_cells.ranges:
+                if cell.coordinate in merged_range:
+                    top_left = ws_f.cell(
+                        row=merged_range.min_row,
+                        column=merged_range.min_col
+                    )
+                    top_left.value = datos["interrogatorio"]
+                    break
+        else:
+            cell.value = datos["interrogatorio"]
 
 
     # Podríamos guardar HC y DNI en algún lugar del frente o dorso.
@@ -198,6 +469,30 @@ def completar_carton_medico(datos):
     wb.save(output)
     output.seek(0)
     return output
+
+    # =======================
+    # 2. PRESCRIPCIÓN BRAQUI
+    # =======================
+
+    dosis_total = datos.get("braqui_dosis_total")
+    n_fx        = datos.get("braqui_n_fracciones")
+    dosis_fx    = datos.get("braqui_dosis_por_fraccion")
+
+    # Tabla 2. Prescripción (columna 'Prescripción')
+    # C36 → Dosis Total
+    # C37 → N˚ de fracción
+    # C38 → Dosis x fracción
+
+    if dosis_total is not None:
+        ws_f["C36"] = dosis_total  # podés poner f"{dosis_total} Gy" si querés
+
+    if n_fx is not None:
+        ws_f["C37"] = int(n_fx) if float(n_fx).is_integer() else n_fx
+
+    if dosis_fx is not None:
+        ws_f["C38"] = dosis_fx
+
+
 
 # ========== RUTAS FLASK ==========
 
