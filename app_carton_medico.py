@@ -8,8 +8,7 @@ import fitz  # PyMuPDF
 import tempfile
 import subprocess
 from openpyxl.cell.cell import MergedCell
-from openpyxl.styles import Alignment
-
+from openpyxl.styles import Alignment, Font
 
 
 
@@ -50,7 +49,7 @@ PAGE = """
     </form>
 
     <p style="font-size:12px;color:#9ca3af;margin-top:20px;">
-      El archivo generado será un <b>.xlsx</b> que podés abrir e imprimir en LibreOffice Calc.
+      El archivo generado será un <b>.pdf</b> que se debera guardar en la carpeta del paciente, listo para imprimir.
     </p>
   </div>
 </body>
@@ -358,8 +357,104 @@ def separar_apellido_nombre(nombre_completo):
     apellido = partes[0]
     nombre = " ".join(partes[1:])
     return apellido, nombre
+def escribir_en_una_linea(ws, cell_addr, texto, base_font_size=12, min_font_size=8, horizontal="center"):
+    """
+    UNA sola línea + centrado prolijo:
+    - shrink_to_fit
+    - ajusta tamaño de fuente si es largo
+    - sin wrap
+    """
+    if not texto:
+        return
+
+    texto = str(texto).strip().replace("\n", " ")
+
+    cell = ws[cell_addr]
+    if isinstance(cell, MergedCell):
+        for merged_range in ws.merged_cells.ranges:
+            if cell.coordinate in merged_range:
+                cell = ws.cell(row=merged_range.min_row, column=merged_range.min_col)
+                break
+
+    cell.value = texto
+
+    # Alineación como el resto (centrado)
+    cell.alignment = Alignment(
+        wrap_text=False,
+        shrink_to_fit=True,
+        vertical="center",
+        horizontal=horizontal  # "center" o "centerContinuous"
+    )
+
+    # Tamaño de fuente según longitud
+    largo = len(texto)
+    size = base_font_size
+    if largo > 25: size = 11
+    if largo > 35: size = 10
+    if largo > 45: size = 9
+    if largo > 55: size = 8
+    if size < min_font_size:
+        size = min_font_size
+
+    try:
+        cell.font = Font(
+            name=cell.font.name,
+            bold=cell.font.bold,
+            italic=cell.font.italic,
+            size=size
+        )
+    except:
+        cell.font = Font(size=size)
 
 # ========== LLENAR PLANTILLA CARTÓN MÉDICO ==========
+def normalizar_interrogatorio(txt: str) -> str:
+    """
+    Une saltos de línea "de corte" (wrap) del PDF para no desperdiciar espacio,
+    pero respeta:
+      - ítems que empiezan con '-'
+      - línea inicial tipo 'Pte de ...'
+    """
+    if not txt:
+        return txt
+
+    lineas = [l.strip() for l in txt.splitlines()]
+    lineas = [l for l in lineas if l != ""]  # sacamos vacías
+
+    out = []
+    for l in lineas:
+        es_item = l.startswith("-") or l.startswith("•")
+
+        if not out:
+            out.append(l)
+            continue
+
+        prev = out[-1].rstrip()
+
+        # Regla 1: si la línea actual es un ítem ("-..."), siempre va en nueva línea
+        if es_item:
+            out.append(l)
+            continue
+
+        # Regla 2: si la anterior es un ítem, lo que sigue suele ser continuación -> unir
+        # (pero con tu PDF generalmente las continuaciones vienen sin '-')
+        if prev.startswith("-"):
+            # si la continuación empieza en minúscula o con letra, la pegamos
+            out[-1] = prev + " " + l
+            continue
+
+        # Regla 3: unir cortes típicos del PDF:
+        # - anterior termina en coma o no termina en punto
+        # - y la siguiente empieza en minúscula (continuación de frase)
+        if (
+            (prev.endswith(",") or (not prev.endswith((".", ":", ";", "?", "!", ")"))))
+            and l[:1].islower()
+        ):
+            out[-1] = prev + " " + l
+        else:
+            out.append(l)
+
+    return "\n".join(out)
+
 
 def completar_carton_medico(datos):
     """
@@ -402,9 +497,11 @@ def completar_carton_medico(datos):
     # (más cosas las vamos agregando luego)
 
     if apellido:
-        ws_f["C9"] = apellido
+        escribir_en_una_linea(ws_f, "C9", apellido, horizontal="center")
+
     if nombre:
-        ws_f["C10"] = nombre
+        escribir_en_una_linea(ws_f, "C10", nombre, horizontal="center")
+
     if edad is not None:
         ws_f["I9"] = edad
             # Peso corporal
@@ -447,20 +544,32 @@ def completar_carton_medico(datos):
 
     # === INTERROGATORIO (C17) ===
     if datos.get("interrogatorio"):
-        cell = ws_f["C17"]   # C17 es donde querés el texto
+        texto_inter = normalizar_interrogatorio(datos["interrogatorio"])
+        cell = ws_f["C17"]   # C17 es donde va el texto largo
 
-    # Por si C17 estuviera dentro de un rango combinado
-        if isinstance(cell, MergedCell):
-            for merged_range in ws_f.merged_cells.ranges:
-                if cell.coordinate in merged_range:
-                    top_left = ws_f.cell(
-                        row=merged_range.min_row,
-                        column=merged_range.min_col
-                    )
-                    top_left.value = datos["interrogatorio"]
-                    break
-        else:
-            cell.value = datos["interrogatorio"]
+    if isinstance(cell, MergedCell):
+        for merged_range in ws_f.merged_cells.ranges:
+            if cell.coordinate in merged_range:
+                top_left = ws_f.cell(
+                    row=merged_range.min_row,
+                    column=merged_range.min_col
+                )
+                top_left.value = texto_inter
+                # 👉 ACÁ va la alineación
+                top_left.alignment = Alignment(
+                    wrap_text=True,
+                    vertical="top",
+                    horizontal="left"
+                )
+                break
+    else:
+        cell.value = texto_inter
+        # 👉 ACÁ va la alineación
+        cell.alignment = Alignment(
+            wrap_text=True,
+            vertical="top",
+            horizontal="left"
+        )
 
 
     # Podríamos guardar HC y DNI en algún lugar del frente o dorso.
@@ -544,14 +653,22 @@ def generar():
             error=f"Error al convertir a PDF con LibreOffice: {e}"
         )
 
-    # 5) Enviar el PDF como descarga
-    nombre_archivo = "Carton_medico.pdf"
+    # 5) Enviar el PDF como descarga (nombre dinámico)
+    id_paciente = (datos.get("id") or "").strip()
+    safe_id = "".join(ch for ch in id_paciente if ch.isalnum() or ch in ("-", "_"))
+
+    if safe_id:
+     nombre_archivo = f"Carton_medico_{safe_id}.pdf"
+    else:
+     nombre_archivo = "Carton_medico_sin_id.pdf"
+
     return send_file(
         pdf_bytes,
         as_attachment=True,
         download_name=nombre_archivo,
         mimetype="application/pdf"
-    )
+)
+
 
 def xlsx_a_pdf_con_libreoffice(xlsx_bytes):
     """
